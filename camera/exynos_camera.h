@@ -449,8 +449,10 @@ struct exynos_camera {
 
 	int auto_focus_enabled;
 	int auto_focus_started;
-    pthread_t auto_focus_thread;
-    pthread_mutex_t auto_focus_mutex;
+	pthread_t auto_focus_thread;
+	pthread_mutex_t auto_focus_mutex;
+	unsigned int auto_focus_gen;
+	int auto_focus_live;
 	// Camera params
 
 	int camera_id;

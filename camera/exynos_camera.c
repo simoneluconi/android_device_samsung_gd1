@@ -647,6 +647,7 @@ int exynos_camera_start(struct exynos_camera *exynos_camera, int id)
 		pthread_mutex_init(&exynos_camera->params_mutex, &attr);
 		pthread_mutexattr_destroy(&attr);
 		pthread_mutex_init(&exynos_camera->preview_mutex, NULL);
+		pthread_mutex_init(&exynos_camera->auto_focus_mutex, NULL);
 	}
 
 	// ION
@@ -5172,70 +5173,110 @@ int exynos_camera_auto_focus(struct exynos_camera *exynos_camera, int auto_focus
 	return 0;
 }
 
+struct exynos_camera_af_arg {
+	struct exynos_camera *exynos_camera;
+	unsigned int gen;
+};
+
 void *exynos_camera_auto_focus_thread(void *data)
 {
+	struct exynos_camera_af_arg *arg = (struct exynos_camera_af_arg *) data;
 	struct exynos_camera *exynos_camera;
+	unsigned int gen;
 	int auto_focus_status = CAMERA_AF_STATUS_FAIL;
 	int auto_focus_completed = 0;
+	int still_current = 0;
 #ifdef EXYNOS_M9MO
 	int auto_focus_polls = 0;
 #endif
 	int rc;
 
-	if (data == NULL)
+	if (arg == NULL || arg->exynos_camera == NULL) {
+		free(arg);
 		return NULL;
+	}
 
-	exynos_camera = (struct exynos_camera *) data;
+	exynos_camera = arg->exynos_camera;
+	gen = arg->gen;
+	free(arg);
 
-	ALOGE("%s: Starting thread", __func__);
-	exynos_camera->auto_focus_started = 1;
+	ALOGE("%s: Starting thread (gen=%u)", __func__, gen);
 
-	while (exynos_camera->auto_focus_enabled) {
+	for (;;) {
 		pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+		if (!exynos_camera->auto_focus_enabled || exynos_camera->auto_focus_gen != gen) {
+			pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+			break;
+		}
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
 		rc = exynos_v4l2_g_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_AUTO_FOCUS_RESULT, &auto_focus_status);
 		if (rc < 0) {
 			ALOGE("%s: Unable to get auto-focus result", __func__);
-			    auto_focus_status = CAMERA_AF_STATUS_FAIL;
+			auto_focus_status = CAMERA_AF_STATUS_FAIL;
 		}
-#ifdef EXYNOS_M9MO
-		// For af-result-raw: get_parameters() must not read it again
-		else
-			exynos_camera->af_result_raw = auto_focus_status;
-#endif
 
-		rc = exynos_camera_auto_focus(exynos_camera, auto_focus_status);
-		if (rc < 0) {
-			ALOGE("%s: Unable to auto-focus", __func__);
-			     auto_focus_status = CAMERA_AF_STATUS_FAIL;
+		pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+		if (!exynos_camera->auto_focus_enabled || exynos_camera->auto_focus_gen != gen) {
+			pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+			break;
 		}
 #ifdef EXYNOS_M9MO
+		if (rc >= 0)
+			exynos_camera->af_result_raw = auto_focus_status;
+
 		// Give the lens 4 s to focus, then report a failure
 		if (auto_focus_status == M9MO_AUTO_FOCUS_IN_PROGRESS && ++auto_focus_polls > 400) {
 			ALOGE("%s: auto-focus timed out", __func__);
-			exynos_camera_auto_focus(exynos_camera, M9MO_AUTO_FOCUS_FAIL);
+			auto_focus_status = M9MO_AUTO_FOCUS_FAIL;
 			auto_focus_completed = 1;
-		} else if (auto_focus_status == M9MO_AUTO_FOCUS_IN_PROGRESS)
-			usleep(10000);
-		else
+		} else if (auto_focus_status != M9MO_AUTO_FOCUS_IN_PROGRESS) {
 			auto_focus_completed = 1;
+		}
 #else
-		if (auto_focus_status == ISX012_AUTO_FOCUS_IN_PROGRESS || auto_focus_status == CAMERA_AF_STATUS_IN_PROGRESS)
-		        usleep(10000);
-		else
+		if (auto_focus_status != ISX012_AUTO_FOCUS_IN_PROGRESS && auto_focus_status != CAMERA_AF_STATUS_IN_PROGRESS)
 			auto_focus_completed = 1;
 #endif
-
+		if (auto_focus_completed) {
+			exynos_camera->auto_focus_enabled = 0;
+			exynos_camera->auto_focus_started = 0;
+		}
 		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
-		if (auto_focus_completed) {
-			exynos_camera->auto_focus_started = 0;
-			exynos_camera_auto_focus_thread_stop(exynos_camera);
+		if (!auto_focus_completed) {
+			usleep(10000);
+			continue;
 		}
+
+		rc = exynos_camera_auto_focus(exynos_camera, auto_focus_status);
+		if (rc < 0)
+			ALOGE("%s: Unable to auto-focus", __func__);
+
+		pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+		still_current = (exynos_camera->auto_focus_gen == gen);
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+
+		if (still_current) {
+			rc = exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_SET_AUTO_FOCUS, AUTO_FOCUS_OFF);
+			if (rc < 0)
+				ALOGE("%s: Unable to set auto-focus off", __func__);
+#ifdef EXYNOS_M9MO
+			rc = exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_AEAWB_LOCK_UNLOCK, AE_UNLOCK_AWB_UNLOCK);
+			if (rc < 0)
+				ALOGE("%s: Unable to unlock AE/AWB", __func__);
+#endif
+		}
+		break;
 	}
 
-	exynos_camera->auto_focus_started = 0;
-	ALOGE("%s: Exiting thread", __func__);
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+	if (exynos_camera->auto_focus_gen == gen)
+		exynos_camera->auto_focus_started = 0;
+	if (exynos_camera->auto_focus_live > 0)
+		exynos_camera->auto_focus_live--;
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+
+	ALOGE("%s: Exiting thread (gen=%u)", __func__, gen);
 
 	return NULL;
 }
@@ -5243,7 +5284,8 @@ void *exynos_camera_auto_focus_thread(void *data)
 int exynos_camera_auto_focus_thread_start(struct exynos_camera *exynos_camera)
 {
 	pthread_attr_t thread_attr;
-	int auto_focus;
+	struct exynos_camera_af_arg *arg = NULL;
+	unsigned int gen;
 	int rc;
 
 	if (exynos_camera == NULL)
@@ -5251,10 +5293,16 @@ int exynos_camera_auto_focus_thread_start(struct exynos_camera *exynos_camera)
 
 	ALOGD("%s()", __func__);
 
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
 	if (exynos_camera->auto_focus_enabled) {
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 		ALOGE("Auto-focus thread was already started!");
 		return -1;
 	}
+	gen = ++exynos_camera->auto_focus_gen;
+	exynos_camera->auto_focus_enabled = 1;
+	exynos_camera->auto_focus_started = 1;
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
 #ifdef EXYNOS_M9MO
 	pthread_mutex_lock(&exynos_camera->params_mutex);
@@ -5267,7 +5315,7 @@ int exynos_camera_auto_focus_thread_start(struct exynos_camera *exynos_camera)
 	if (exynos_camera->zoom_action != V4L2_OPTICAL_ZOOM_STOP) {
 		pthread_mutex_unlock(&exynos_camera->params_mutex);
 		ALOGE("%s: The lens is zooming, no auto-focus", __func__);
-		return -1;
+		goto error;
 	}
 
 	exynos_camera_m9mo_auto_focus_mode(exynos_camera);
@@ -5275,7 +5323,12 @@ int exynos_camera_auto_focus_thread_start(struct exynos_camera *exynos_camera)
 	pthread_mutex_unlock(&exynos_camera->params_mutex);
 #endif
 
-	pthread_mutex_init(&exynos_camera->auto_focus_mutex, NULL);
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+	if (!exynos_camera->auto_focus_enabled || exynos_camera->auto_focus_gen != gen) {
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+		return 0;
+	}
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
 	rc = exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_SET_AUTO_FOCUS, AUTO_FOCUS_ON);
 	if (rc < 0) {
@@ -5283,55 +5336,82 @@ int exynos_camera_auto_focus_thread_start(struct exynos_camera *exynos_camera)
 		goto error;
 	}
 
+	arg = malloc(sizeof(*arg));
+	if (arg == NULL)
+		goto error_af_on;
+	arg->exynos_camera = exynos_camera;
+	arg->gen = gen;
+
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+	if (!exynos_camera->auto_focus_enabled || exynos_camera->auto_focus_gen != gen) {
+		int stopped = !exynos_camera->auto_focus_enabled;
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+		free(arg);
+		if (stopped) {
+			exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_SET_AUTO_FOCUS, AUTO_FOCUS_OFF);
+#ifdef EXYNOS_M9MO
+			exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_AEAWB_LOCK_UNLOCK, AE_UNLOCK_AWB_UNLOCK);
+#endif
+		}
+		return 0;
+	}
+	exynos_camera->auto_focus_live++;
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+
 	pthread_attr_init(&thread_attr);
 	pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
 
-	exynos_camera->auto_focus_enabled = 1;
-
-	rc = pthread_create(&exynos_camera->auto_focus_thread, &thread_attr, exynos_camera_auto_focus_thread, (void *) exynos_camera);
-	if (rc < 0) {
+	rc = pthread_create(&exynos_camera->auto_focus_thread, &thread_attr, exynos_camera_auto_focus_thread, (void *) arg);
+	pthread_attr_destroy(&thread_attr);
+	if (rc != 0) {
 		ALOGE("%s: Unable to create thread", __func__);
-		goto error;
+		free(arg);
+		pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+		if (exynos_camera->auto_focus_live > 0)
+			exynos_camera->auto_focus_live--;
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+		goto error_af_on;
 	}
 
-	rc = 0;
-	goto complete;
+	return 0;
+
+error_af_on:
+	exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_SET_AUTO_FOCUS, AUTO_FOCUS_OFF);
+#ifdef EXYNOS_M9MO
+	exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_AEAWB_LOCK_UNLOCK, AE_UNLOCK_AWB_UNLOCK);
+#endif
 
 error:
-	pthread_mutex_destroy(&exynos_camera->auto_focus_mutex);
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+	if (exynos_camera->auto_focus_gen == gen) {
+		exynos_camera->auto_focus_enabled = 0;
+		exynos_camera->auto_focus_started = 0;
+	}
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
-	rc = -1;
-
-complete:
-	return rc;
+	return -1;
 }
 
 void exynos_camera_auto_focus_thread_stop(struct exynos_camera *exynos_camera)
 {
 	int rc;
-	int i;
 
 	if (exynos_camera == NULL)
 		return;
 
 	ALOGD("%s()", __func__);
 
+	pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
 	if (!exynos_camera->auto_focus_enabled) {
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 		ALOGE("Auto-focus thread was already stopped!");
 		return;
 	}
 
 	exynos_camera->auto_focus_enabled = 0;
-
-	// Wait for the thread to end
-	i = 0;
-	while (exynos_camera->auto_focus_started) {
-		if (i++ > 10000) {
-			ALOGE("Auto-focus thread is taking too long to end, something is going wrong");
-			break;
-		}
-		usleep(100);
-	}
+	exynos_camera->auto_focus_started = 0;
+	exynos_camera->auto_focus_gen++;
+	pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
 
 	rc = exynos_v4l2_s_ctrl(exynos_camera, 0, V4L2_CID_CAMERA_SET_AUTO_FOCUS, AUTO_FOCUS_OFF);
 	if (rc < 0)
@@ -5347,8 +5427,6 @@ void exynos_camera_auto_focus_thread_stop(struct exynos_camera *exynos_camera)
 	if (rc < 0)
 		ALOGE("%s: Unable to unlock AE/AWB", __func__);
 #endif
-
-	pthread_mutex_destroy(&exynos_camera->auto_focus_mutex);
 }
 #endif
 /*
@@ -6115,8 +6193,20 @@ int exynos_camera_send_command(struct camera_device *dev,
  */
 static void exynos_camera_quiesce(struct exynos_camera *exynos_camera)
 {
-	if (exynos_camera->auto_focus_enabled)
-		exynos_camera_auto_focus_thread_stop(exynos_camera);
+	int i;
+
+	exynos_camera_callback_lock(exynos_camera);
+	exynos_camera_auto_focus_thread_stop(exynos_camera);
+	for (i = 0; i < 200; i++) {
+		int live;
+		pthread_mutex_lock(&exynos_camera->auto_focus_mutex);
+		live = exynos_camera->auto_focus_live;
+		pthread_mutex_unlock(&exynos_camera->auto_focus_mutex);
+		if (live == 0)
+			break;
+		usleep(10000);
+	}
+	exynos_camera_callback_unlock(exynos_camera);
 
 	if (exynos_camera->m9mo_picture_thread_valid) {
 		pthread_join(exynos_camera->m9mo_picture_thread, NULL);
@@ -6204,6 +6294,7 @@ int exynos_camera_close(hw_device_t *device)
 		exynos_params_free(exynos_camera);
 		pthread_mutex_destroy(&exynos_camera->params_mutex);
 		pthread_mutex_destroy(&exynos_camera->preview_mutex);
+		pthread_mutex_destroy(&exynos_camera->auto_focus_mutex);
 
 		free(exynos_camera);
 	}
@@ -6270,6 +6361,7 @@ error:
 	exynos_params_free(exynos_camera);
 	pthread_mutex_destroy(&exynos_camera->params_mutex);
 	pthread_mutex_destroy(&exynos_camera->preview_mutex);
+	pthread_mutex_destroy(&exynos_camera->auto_focus_mutex);
 
 error_device:
 	if (camera_device != NULL)
