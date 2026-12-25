@@ -343,9 +343,10 @@ struct exynos_camera {
 	pthread_mutex_t capture_mutex;
 	pthread_mutex_t capture_lock_mutex;
 	int capture_thread_running;
-	int capture_thread_enabled;
+	int capture_stop_fd;
+	_Atomic int capture_thread_enabled;
 
-	int capture_enabled;
+	_Atomic int capture_enabled;
 	struct exynos_exif exif;
 	camera_memory_t *capture_memory;
 	int capture_memory_address;
@@ -660,7 +661,7 @@ int exynos_v4l2_open(struct exynos_camera *exynos_camera, int exynos_v4l2_id);
 void exynos_v4l2_close(struct exynos_camera *exynos_camera, int exynos_v4l2_id);
 int exynos_v4l2_ioctl(struct exynos_camera *exynos_camera, int exynos_v4l2_id,
 	int request, void *data);
-int exynos_v4l2_poll(struct exynos_camera *exynos_camera, int exynos_v4l2_id);
+int exynos_v4l2_poll(struct exynos_camera *exynos_camera, int exynos_v4l2_id, int stop_fd);
 int exynos_v4l2_qbuf(struct exynos_camera *exynos_camera, int exynos_v4l2_id,
 	int type, int memory, int index, unsigned long userptr);
 int exynos_v4l2_s_ext_ctrl_face_detection(struct exynos_camera *exynos_camera,

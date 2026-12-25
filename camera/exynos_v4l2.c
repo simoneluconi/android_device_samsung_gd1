@@ -151,9 +151,9 @@ int exynos_v4l2_ioctl(struct exynos_camera *exynos_camera, int exynos_v4l2_id,
 	return ioctl(fd, request, data);
 }
 
-int exynos_v4l2_poll(struct exynos_camera *exynos_camera, int exynos_v4l2_id)
+int exynos_v4l2_poll(struct exynos_camera *exynos_camera, int exynos_v4l2_id, int stop_fd)
 {
-	struct pollfd events;
+	struct pollfd events[2] = { 0 };
 	int fd;
 	int rc;
 
@@ -166,12 +166,16 @@ int exynos_v4l2_poll(struct exynos_camera *exynos_camera, int exynos_v4l2_id)
 		return -1;
 	}
 
-	memset(&events, 0, sizeof(events));
-	events.fd = fd;
-	events.events = POLLIN | POLLERR;
+	events[0].fd = fd;
+	events[0].events = POLLIN | POLLERR;
+	events[1].fd = stop_fd;
+	events[1].events = POLLIN;
 
-	rc = poll(&events, 1, 1000);
-	if (rc < 0 || events.revents & POLLERR)
+	rc = poll(events, stop_fd >= 0 ? 2 : 1, 1000);
+	// Stop takes priority even if STREAMOFF also woke the video fd.
+	if (rc > 0 && events[1].revents)
+		return 0;
+	if (rc < 0 || events[0].revents & POLLERR)
 		return -1;
 
 	return rc;

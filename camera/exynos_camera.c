@@ -21,6 +21,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/eventfd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -2515,12 +2516,12 @@ int exynos_camera_capture(struct exynos_camera *exynos_camera)
 
 	index = exynos_v4l2_dqbuf_cap(exynos_camera, 0);
 	if (index < 0 || index >= buffers_count) {
-		rc = exynos_v4l2_poll(exynos_camera, 0);
+		rc = exynos_v4l2_poll(exynos_camera, 0, exynos_camera->capture_stop_fd);
 		if (rc < 0) {
 			ALOGE("%s Unable to poll", __func__);
 			goto error;
 		} else if (rc == 0) {
-			// Timeout
+			// Timeout or capture thread stop
 			rc = 0;
 			goto complete;
 		}
@@ -2848,6 +2849,11 @@ int exynos_camera_capture_thread_start(struct exynos_camera *exynos_camera)
 		return -1;
 	}
 
+	// One event per thread lifetime. A stop before poll() stays queued.
+	exynos_camera->capture_stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (exynos_camera->capture_stop_fd < 0)
+		ALOGW("%s: eventfd unavailable, using poll timeout", __func__);
+
 	pthread_mutex_init(&exynos_camera->capture_mutex, NULL);
 	pthread_mutex_init(&exynos_camera->capture_lock_mutex, NULL);
 
@@ -2876,6 +2882,10 @@ int exynos_camera_capture_thread_start(struct exynos_camera *exynos_camera)
 	goto complete;
 
 error:
+	if (exynos_camera->capture_stop_fd >= 0) {
+		close(exynos_camera->capture_stop_fd);
+		exynos_camera->capture_stop_fd = -1;
+	}
 	pthread_mutex_destroy(&exynos_camera->capture_mutex);
 	pthread_mutex_destroy(&exynos_camera->capture_lock_mutex);
 
@@ -2887,7 +2897,7 @@ complete:
 
 void exynos_camera_capture_thread_stop(struct exynos_camera *exynos_camera)
 {
-	int i;
+	const uint64_t wake = 1;
 
 	if (exynos_camera == NULL)
 		return;
@@ -2902,16 +2912,24 @@ void exynos_camera_capture_thread_stop(struct exynos_camera *exynos_camera)
 	exynos_camera->capture_enabled = 0;
 	exynos_camera->capture_thread_enabled = 0;
 
+	if (exynos_camera->capture_stop_fd >= 0 &&
+	    TEMP_FAILURE_RETRY(write(exynos_camera->capture_stop_fd, &wake, sizeof(wake))) < 0 &&
+	    errno != EAGAIN)
+		ALOGW("%s: unable to wake capture poll", __func__);
+
 	// Open the start gate, in case capture_start() never did
 	pthread_mutex_unlock(&exynos_camera->capture_lock_mutex);
 
 	/*
 	 * Wait for the thread to end. It must be gone before capture_stop()
 	 * frees the capture memory it uses: freeing it under a running thread
-	 * crashed the provider. A blocked DQBUF returns within the 1 s poll
-	 * timeout, or at once after STREAMOFF.
+	 * crashed the provider. Keep the wake fd alive until join returns.
 	 */
 	pthread_join(exynos_camera->capture_thread, NULL);
+	if (exynos_camera->capture_stop_fd >= 0) {
+		close(exynos_camera->capture_stop_fd);
+		exynos_camera->capture_stop_fd = -1;
+	}
 	exynos_camera->capture_thread_running = 0;
 
 	pthread_mutex_destroy(&exynos_camera->capture_mutex);
@@ -4023,7 +4041,7 @@ static int exynos_camera_m9mo_get_frame(struct exynos_camera *exynos_camera,
 		}
 
 		for (i = 0, rc = 0; rc == 0 && i < 5; i++)
-			rc = exynos_v4l2_poll(exynos_camera, 0);
+			rc = exynos_v4l2_poll(exynos_camera, 0, -1);
 		if (rc > 0)
 			break;
 	}
